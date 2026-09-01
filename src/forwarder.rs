@@ -809,10 +809,7 @@ impl Distributor {
                         }
                         if notif_clients.is_empty() {
                             info!("get_event cmd=DELNOTIF after=empty");
-                            if removed_notification_client.index == index &&
-                                notif_clients[nindex].client_source_port == client_source_port {
-                                answer_client_do_not_talk_to_beckhoff = false;
-                            }
+                            answer_client_do_not_talk_to_beckhoff = false;
                         } else {
                             info!("get_event cmd=DELNOTIF notif_handle_to_client_indices_map \
                                    notif_clients after={notif_clients:?} \
