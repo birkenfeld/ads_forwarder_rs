@@ -807,7 +807,7 @@ impl Distributor {
                 }
             } else if request.get_cmd() == DELNOTIF {
                 // Delete notification
-                let mut answer_client_do_not_talk_to_beckhoff = true;
+                let mut do_not_talk_to_beckhoff = true;
                 let len = request.get_length();
                 let client_source_port = request.get_source_port();
                 let handle = LE::read_u32(&request.0[38..]);
@@ -833,7 +833,7 @@ impl Distributor {
                         }
                         if notif_clients.is_empty() {
                             info!("get_event cmd=DELNOTIF after=empty");
-                            answer_client_do_not_talk_to_beckhoff = false;
+                            do_not_talk_to_beckhoff = false;
                         } else {
                             info!("get_event cmd=DELNOTIF notif_handle_to_client_indices_map \
                                    notif_clients after={notif_clients:?} \
@@ -844,22 +844,25 @@ impl Distributor {
                         info!("get_event cmd=DELNOTIF notif_handle_to_client_indices_map.get=None");
                     }
                 }
-                if answer_client_do_not_talk_to_beckhoff {
-                    let is_reply = true;
-                    let reply_msg = AdsMessage::new(request.get_source_id(),
-                                                    client_source_port,
-                                                    request.get_dest_id(),
-                                                    request.get_dest_port(),
-                                                    request.get_cmd(),
-                                                    is_reply,
-                                                    request.get_invoke_id(),
-                                                    b"\x00\x00\x00\x00");
-                    if self.summarize {
-                        reply_msg.summarize(InOutClientBH::OutToClnt, self.dump);
-                    }
-                    if let Err(err) = (&client.sock).write_all(&reply_msg.0) {
-                        warn!("error reply cmd=DELNOTIF to client: {err}");
-                    }
+                {
+                  // send a reply to the client with no error
+                  let is_reply = true;
+                  let reply_msg = AdsMessage::new(request.get_source_id(),
+                                                  client_source_port,
+                                                  request.get_dest_id(),
+                                                  request.get_dest_port(),
+                                                  request.get_cmd(),
+                                                  is_reply,
+                                                  request.get_invoke_id(),
+                                                  b"\x00\x00\x00\x00");
+                  if self.summarize {
+                      reply_msg.summarize(InOutClientBH::OutToClnt, self.dump);
+                  }
+                  if let Err(err) = (&client.sock).write_all(&reply_msg.0) {
+                      warn!("error reply cmd=DELNOTIF to client: {err}");
+                  }
+                }
+                if do_not_talk_to_beckhoff {
                     return;
                 }
                 // Continue: Remove the notification in Beckhoff
