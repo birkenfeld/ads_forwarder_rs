@@ -216,7 +216,12 @@ impl AdsMessage {
                     let igrp = LE::read_u32(&self.0[38..]);
                     let ioff = LE::read_u32(&self.0[42..]);
                     let len  = LE::read_u32(&self.0[46..]);
-                    debug!("{prefix}: {igrp:#x}:{ioff:#x} {len} bytes");
+                    if cmd == WRITE && igrp == 0xF006 && len == 4 {
+                        let handle = LE::read_u32(&self.0[50..]);
+                        debug!("{prefix}: symbol release handle{handle:x}");
+                    } else {
+                        debug!("{prefix}: {igrp:#x}:{ioff:#x} {len} bytes");
+                    }
                     debug_printed = true;
                 }
                 ADDNOTIF => if self.0.len() >= 61 {
