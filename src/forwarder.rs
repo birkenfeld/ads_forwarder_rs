@@ -330,7 +330,8 @@ impl Distributor {
                     Some(notif_clients) => {
                         let mut any_client = false;
                         let is_reply = false;
-                        let invoke_id = 0;
+                        self.invoke_id_our_req = (self.invoke_id_our_req + 1) & 0xFFFF;
+                        let invoke_id = self.invoke_id_our_req;
                         // Construct a fake message with a single notification
                         let mut notif_data = NotifData::new();
                         notif_data.add_stamp(sample.timestamp, &[(sample.handle, sample.data)]);
@@ -387,7 +388,8 @@ impl Distributor {
                         /* delete the notification without clients */
                         let mut data = Vec::new();
                         data.write_u32::<LE>(handle).unwrap();
-                        let invoke_id = 0;
+                        self.invoke_id_our_req = (self.invoke_id_our_req + 1) & 0xFFFF;
+                        let invoke_id = self.invoke_id_our_req;
                         let is_reply = false;
                         let req_msg = AdsMessage::new(self.bh.netid,
                                                       dest_port,
@@ -515,7 +517,7 @@ impl Distributor {
                                 continue 'select;
                             },
                             None => {
-                                info!("get_event invoke_id_patched={invoke_id_patched} NOT FOUND");
+                                info!("get_event invoke_id_patched={invoke_id_patched:#08x} NOT FOUND");
                             },
                         }
                         continue 'select;
@@ -773,7 +775,8 @@ impl Distributor {
                                     info!("get_event notif_handle_to_last_notif_stream_map handle={handle}");
                                     /***************/
                                     let is_reply = false;
-                                    let invoke_id = 0;
+                                    self.invoke_id_our_req = (self.invoke_id_our_req + 1) & 0xFFFF;
+                                    let invoke_id = self.invoke_id_our_req;
                                     let noti_msg = AdsMessage::new(request.get_source_id(),
                                                                    client_source_port,
                                                                    request.get_dest_id(),
