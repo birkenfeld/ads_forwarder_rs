@@ -320,7 +320,10 @@ impl Distributor {
 
     /// Handle a notification message by splitting it into individual messages for
     /// possibly different clients
-    fn handle_notification(&mut self, msg: AdsMessage) {
+    fn handle_notification(&mut self, bh_sock: &mut TcpStream, msg: AdsMessage) {
+        let dest_port = msg.get_source_port();
+        let dest_id = msg.get_dest_id();
+
         if let Ok(notif) = ads::notif::Notification::new(msg.0) {
             for sample in notif.samples() {
                 match self.notif_handle_to_client_indices_map.get(&sample.handle) {
@@ -377,8 +380,29 @@ impl Distributor {
                             }
                         }
                     }
-                    None => info!("get_event notif_handle_to_client_indices_map.get=None sample.handle={}",
-                                  sample.handle)
+                    None => {
+                        let handle = sample.handle;
+                        info!("get_event notif_handle_to_client_indices_map. removing stale handle={}",
+                              handle);
+                        /* delete the notification without clients */
+                        let mut data = Vec::new();
+                        data.write_u32::<LE>(handle).unwrap();
+                        let invoke_id = 0;
+                        let is_reply = false;
+                        let req_msg = AdsMessage::new(self.bh.netid,
+                                                      dest_port,
+                                                      dest_id,
+                                                      10000,
+                                                      DELNOTIF,
+                                                      is_reply,
+                                                      invoke_id,
+                                                      &data);
+                        if self.summarize {
+                            info!("To Beckhoff =========================================");
+                            req_msg.summarize(InOutClientBH::OutToBeck, self.dump);
+                        }
+                        bh_sock.write_all(&req_msg.0).unwrap();
+                    }
                 }
             }
         }
@@ -432,7 +456,7 @@ impl Distributor {
                             // Do something ?
                             continue 'select;
                         } else if cmd == NOTIF {
-                            self.handle_notification(msg);
+                            self.handle_notification(&mut bh_sock, msg);
                             continue 'select;
                         }
 
