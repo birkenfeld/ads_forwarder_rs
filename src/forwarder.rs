@@ -123,7 +123,13 @@ pub struct Forwarder {
 struct ClientRequest {
     index: usize,
     invoke_id: u32,
+    client_source_port: u16,
     add_notif_req_data: Option::<crate::util::AddNotifReqData>,
+}
+#[derive(Debug)]
+struct NotificationClient {
+    index: usize,
+    client_source_port: u16,
 }
 
 /// The distributor is the heart of the TCP part of the forwarder.
@@ -153,7 +159,7 @@ struct Distributor {
        to the different clients.
      */
     notif_req_data_to_handle_map: HashMap<crate::util::AddNotifReqData, u32>,
-    notif_handle_to_client_indices_map: HashMap<u32, Vec<usize>>,
+    notif_handle_to_client_indices_map: HashMap<u32, Vec<NotificationClient>>,
     notif_handle_to_last_notif_stream_map: HashMap<u32, NotifData>,
     //notification_req_client_map: HashMap<u32, crate::util::AddNotifReqData>,
     conn_rx: Receiver<TcpStream>,
@@ -167,7 +173,6 @@ struct ClientConn {
     chan: Receiver<ReadEvent>, // channel to receive messages (or quit)
     peer: SocketAddr, // peer address for convenience
     client_id: AmsNetId, // client's real ID
-    client_source_port: u16,
     clients_bh_id: AmsNetId, // client thinks this is Beckhoff's ID
     clients_bh_dest_port: u16, // client talks to this port
     virtual_id: AmsNetId, // virtual ID for the temporary route
@@ -315,14 +320,18 @@ impl Distributor {
 
     /// Handle a notification message by splitting it into individual messages for
     /// possibly different clients
-    fn handle_notification(&mut self, msg: AdsMessage) {
+    fn handle_notification(&mut self, bh_sock: &mut TcpStream, msg: AdsMessage) {
+        let dest_port = msg.get_source_port();
+        let dest_id = msg.get_dest_id();
+
         if let Ok(notif) = ads::notif::Notification::new(msg.0) {
             for sample in notif.samples() {
                 match self.notif_handle_to_client_indices_map.get(&sample.handle) {
-                    Some(notif_indices) => {
+                    Some(notif_clients) => {
                         let mut any_client = false;
                         let is_reply = false;
-                        let invoke_id = 0;
+                        self.invoke_id_our_req = (self.invoke_id_our_req + 1) & 0xFFFF;
+                        let invoke_id = self.invoke_id_our_req;
                         // Construct a fake message with a single notification
                         let mut notif_data = NotifData::new();
                         notif_data.add_stamp(sample.timestamp, &[(sample.handle, sample.data)]);
@@ -331,12 +340,14 @@ impl Distributor {
                                   &sample.handle, &sample.timestamp, &sample.data);
                         }
 
-                        for &index in notif_indices {
+                        for notification_client in notif_clients {
+                            let index = notification_client.index;
+                            let client_source_port = notification_client.client_source_port;
                             if self.clients.len() > index {
                                 let client = &self.clients[index];
                                 if client.used {
                                     let reply = AdsMessage::new(client.client_id,
-                                                                client.client_source_port,
+                                                                client_source_port,
                                                                 client.clients_bh_id,
                                                                 client.clients_bh_dest_port,
                                                                 NOTIF,
@@ -370,8 +381,30 @@ impl Distributor {
                             }
                         }
                     }
-                    None => info!("get_event notif_handle_to_client_indices_map.get=None sample.handle={}",
-                                  sample.handle)
+                    None => {
+                        let handle = sample.handle;
+                        info!("get_event notif_handle_to_client_indices_map. removing stale handle={}",
+                              handle);
+                        /* delete the notification without clients */
+                        let mut data = Vec::new();
+                        data.write_u32::<LE>(handle).unwrap();
+                        self.invoke_id_our_req = (self.invoke_id_our_req + 1) & 0xFFFF;
+                        let invoke_id = self.invoke_id_our_req;
+                        let is_reply = false;
+                        let req_msg = AdsMessage::new(self.bh.netid,
+                                                      dest_port,
+                                                      dest_id,
+                                                      10000,
+                                                      DELNOTIF,
+                                                      is_reply,
+                                                      invoke_id,
+                                                      &data);
+                        if self.summarize {
+                            info!("To Beckhoff =========================================");
+                            req_msg.summarize(InOutClientBH::OutToBeck, self.dump);
+                        }
+                        bh_sock.write_all(&req_msg.0).unwrap();
+                    }
                 }
             }
         }
@@ -425,7 +458,7 @@ impl Distributor {
                             // Do something ?
                             continue 'select;
                         } else if cmd == NOTIF {
-                            self.handle_notification(msg);
+                            self.handle_notification(&mut bh_sock, msg);
                             continue 'select;
                         }
 
@@ -435,6 +468,7 @@ impl Distributor {
                             Some(client_req) => {
                                 let index = client_req.index;
                                 let invoke_id_orig = client_req.invoke_id;
+                                let client_source_port = client_req.client_source_port;
                                 msg.patch_invoke_id(invoke_id_orig);
 
                                 // if it is an add-notification message, remember the notification handles
@@ -447,18 +481,19 @@ impl Distributor {
                                     match client_req.add_notif_req_data {
                                         Some(add_notif_req_data) => {
                                             self.notif_req_data_to_handle_map.insert(add_notif_req_data, handle);
+                                            let notification_client = NotificationClient{index, client_source_port};
                                             match self.notif_handle_to_client_indices_map.get_mut(&handle) {
-                                                Some(notif_indices) => {
-                                                    debug!("get_event notif notif_indices=\
-                                                            {notif_indices:?} index={index}");
-                                                    notif_indices.push(index);
+                                                Some(notif_clients) => {
+                                                    debug!("get_event notif notif_clients=\
+                                                            {notif_clients:?} index={index}");
+                                                    notif_clients.push(notification_client);
                                                 }
                                                 _ => {
-                                                    let mut notif_indices = Vec::new();
+                                                    let mut notif_clients = Vec::new();
                                                     debug!("get_event notif notif_indices=new index={index}");
-                                                    notif_indices.push(index);
+                                                    notif_clients.push(notification_client);
                                                     self.notif_handle_to_client_indices_map.insert(
-                                                        handle, notif_indices);
+                                                        handle, notif_clients);
                                                 }
                                             }
                                         },
@@ -477,19 +512,20 @@ impl Distributor {
 
                                 let client = &self.clients[index];
                                 if client.used {
-                                    self.msg_from_beckhoff(msg, client, true);
+                                    self.msg_from_beckhoff(msg, client, client_source_port);
                                 }
                                 continue 'select;
                             },
                             None => {
-                                info!("get_event invoke_id_patched={invoke_id_patched} NOT FOUND");
+                                info!("get_event invoke_id_patched={invoke_id_patched:#08x} NOT FOUND");
                             },
                         }
                         continue 'select;
                     }
                     for client in &self.clients {
                         if client.used && client.virtual_id == msg.get_dest_id() {
-                            self.msg_from_beckhoff(msg, client, false);
+                            let dest_port = msg.get_dest_port();
+                            self.msg_from_beckhoff(msg, client, dest_port);
                             continue 'select;
                         }
                     }
@@ -526,22 +562,24 @@ impl Distributor {
                         debug!("ClientQuit notif_req_data_to_handle_map notif_req_data={notif_req_data:?}");
                         if let Some(&handle) = self.notif_req_data_to_handle_map.get(notif_req_data) {
                             match self.notif_handle_to_client_indices_map.get_mut(&handle) {
-                                Some(notif_indices) => {
-                                    debug!("ClientQuit handle={handle} notif_indices={notif_indices:?}");
+                                Some(notif_clients) => {
+                                    debug!("ClientQuit handle={handle} notif_clients={notif_clients:?}");
                                     let mut nindex = 0;
-                                    let mut removed_index = 0xFFFFFFF;
-                                    while nindex < notif_indices.len() {
-                                        if notif_indices[nindex] == index {
-                                            removed_index = notif_indices.swap_remove(nindex);
-                                            break;
+                                    let mut removed_notification_client = NotificationClient{index: 0xFFFFFFF,
+                                                                                             client_source_port : 0};
+                                    while nindex < notif_clients.len() {
+                                        /* Whole client quit. */
+                                        if notif_clients[nindex].index == index {
+                                            removed_notification_client = notif_clients.swap_remove(nindex);
+                                            debug!("ClientQuit removed_notification_client={removed_notification_client:?}");
                                         }
                                         nindex += 1;
                                     }
-                                    if notif_indices.is_empty() {
+                                    if notif_clients.is_empty() {
                                         //notif_req_data_to_beleted.push(Some(*notif_req_data));
                                         notif_req_data_to_beleted.push(*notif_req_data);
-                                        debug!("ClientQuit notif_handle_to_client_indices_map notif_indices \
-                                                after=empty removed_index={removed_index}");
+                                        debug!("ClientQuit notif_handle_to_client_indices_map notif_clients \
+                                                after=empty");
                                         let is_reply = false;
                                         self.invoke_id_our_req = (self.invoke_id_our_req + 1) & 0xFFFF;
                                         let invoke_id = self.invoke_id_our_req;
@@ -566,11 +604,11 @@ impl Distributor {
 
                                     } else {
                                         debug!("ClientQuit notif_handle_to_client_indices_map \
-                                                notif_indices after={notif_indices:?} removed_index={removed_index}");
+                                                notif_clients after={notif_clients:?} removed_notification_client={removed_notification_client:?}");
                                     }
-                                    debug!("ClientQuit after retain: notif_indices={notif_indices:?}");
+                                    debug!("ClientQuit after retain: notif_clients={notif_clients:?}");
                                 }
-                                None => debug!("ClientQuit notif_indices=None"),
+                                None => debug!("ClientQuit notif_clients=None"),
                             }
                         }
                     }
@@ -625,20 +663,16 @@ impl Distributor {
         }
         self.clients.push(ClientConn { used: true, sock, peer, virtual_id, chan: cl_rx,
                                        client_id: Default::default(),
-                                       client_source_port: 0,
                                        clients_bh_id: Default::default(),
                                        clients_bh_dest_port: 0});
         Ok(())
     }
 
     /// Handles a message coming from the Beckhoff intended for the given client.
-    fn msg_from_beckhoff(&self, mut reply: AdsMessage, client: &ClientConn, patch_port: bool) {
+    fn msg_from_beckhoff(&self, mut reply: AdsMessage, client: &ClientConn, client_source_port: u16) {
         reply.patch_source_id(client.clients_bh_id);
         reply.patch_dest_id(client.client_id);
-        if patch_port {
-            // patching the port is questionable... keeping it only for Single-Net-ID mode for now
-            reply.patch_dest_port(client.client_source_port);
-        }
+        reply.patch_dest_port(client_source_port);
         if self.summarize {
             reply.summarize(InOutClientBH::OutToClnt, self.dump);
         }
@@ -659,12 +693,12 @@ impl Distributor {
             info!("From Client =========================================");
             request.summarize(InOutClientBH::InFrmClnt, self.dump);
         }
+        let client_source_port = request.get_source_port();
         // first request: remember NetIDs of the requests
         let client = &mut self.clients[index];
         if client.client_id.is_zero() {
             info!("client {} has NetID {}", client.peer, request.get_source_id());
             client.client_id = request.get_source_id();
-            client.client_source_port = request.get_source_port();
             client.clients_bh_id = request.get_dest_id();
             client.clients_bh_dest_port = request.get_dest_port();
 
@@ -701,13 +735,14 @@ impl Distributor {
                                     {add_notif_req_data0:?} handle={handle}");
                             // There is already a notification
                             match self.notif_handle_to_client_indices_map.get_mut(handle) {
-                                Some(notif_indices) => {
+                                Some(notif_clients) => {
+                                    let notification_client = NotificationClient{index, client_source_port};
                                     debug!("get_event client_msg add_notif_req \
-                                            index={index} notif_indices={notif_indices:?}");
-                                    notif_indices.push(index);
+                                            index={index} notif_clients={notif_clients:?}");
+                                    notif_clients.push(notification_client);
                                 }
                                 None => {
-                                    debug!("get_event add_notif_req notif_indices=None");
+                                    debug!("get_event add_notif_req notif_clients=None");
                                 }
                             }
                             {
@@ -718,7 +753,7 @@ impl Distributor {
                                 data.write_u32::<LE>(*handle).unwrap();
                                 let is_reply = true;
                                 let reply_msg = AdsMessage::new(request.get_source_id(),
-                                                                request.get_source_port(),
+                                                                client_source_port,
                                                                 request.get_dest_id(),
                                                                 request.get_dest_port(),
                                                                 request.get_cmd(),
@@ -740,9 +775,10 @@ impl Distributor {
                                     info!("get_event notif_handle_to_last_notif_stream_map handle={handle}");
                                     /***************/
                                     let is_reply = false;
-                                    let invoke_id = 0;
+                                    self.invoke_id_our_req = (self.invoke_id_our_req + 1) & 0xFFFF;
+                                    let invoke_id = self.invoke_id_our_req;
                                     let noti_msg = AdsMessage::new(request.get_source_id(),
-                                                                   request.get_source_port(),
+                                                                   client_source_port,
                                                                    request.get_dest_id(),
                                                                    request.get_dest_port(),
                                                                    8,
@@ -774,59 +810,62 @@ impl Distributor {
                 }
             } else if request.get_cmd() == DELNOTIF {
                 // Delete notification
-                let mut answer_client_do_not_talk_to_beckhoff = true;
+                let mut do_not_talk_to_beckhoff = true;
                 let len = request.get_length();
+                let client_source_port = request.get_source_port();
                 let handle = LE::read_u32(&request.0[38..]);
                 info!("get_event cmd=DELNOTIF len={len} handle={handle}");
                 match self.notif_handle_to_client_indices_map.get_mut(&handle) {
-                    Some(notif_indices) => {
+                    Some(notif_clients) => {
                         let mut nindex = 0;
-                        let mut removed_index = 0xFFFFFFF;
+                        let mut removed_notification_client = NotificationClient{index: 0xFFFFFFF, client_source_port : 0};
                         info!("get_event cmd=DELNOTIF notif_handle_to_client_indices_map \
-                               notif_indices before={notif_indices:?}");
+                               notif_clients before={notif_clients:?}");
                         // Find the client index.
                         // Note: A "client" can have more than one notifications
                         // This happens when we use a Windows system as a client,
                         // And now the windows clients are mapped into one client against us
-                        while nindex < notif_indices.len() {
-                            if notif_indices[nindex] == index {
-                                removed_index = notif_indices.swap_remove(nindex);
+                        while nindex < notif_clients.len() {
+                            if notif_clients[nindex].index == index &&
+                                notif_clients[nindex].client_source_port == client_source_port {
+                                    removed_notification_client = notif_clients.swap_remove(nindex);
+                                    info!("get_event cmd=DELNOTIF removed_notification_client={removed_notification_client:?}");
                                 break;
                             }
                             nindex += 1;
                         }
-                        if notif_indices.is_empty() {
-                            info!("get_event cmd=DELNOTIF notif_handle_to_client_indices_map \
-                                   notif_indices after=empty removed_index={removed_index}");
-                            if removed_index == index {
-                                answer_client_do_not_talk_to_beckhoff = false;
-                            }
+                        if notif_clients.is_empty() {
+                            info!("get_event cmd=DELNOTIF after=empty");
+                            do_not_talk_to_beckhoff = false;
                         } else {
                             info!("get_event cmd=DELNOTIF notif_handle_to_client_indices_map \
-                                   notif_indices after={notif_indices:?} \
-                                   removed_index={removed_index}");
+                                   notif_clients after={notif_clients:?} \
+                                   removed_notification_client={removed_notification_client:?}");
                         }
                     }
                     None => {
                         info!("get_event cmd=DELNOTIF notif_handle_to_client_indices_map.get=None");
                     }
                 }
-                if answer_client_do_not_talk_to_beckhoff {
-                    let is_reply = true;
-                    let reply_msg = AdsMessage::new(request.get_source_id(),
-                                                    request.get_source_port(),
-                                                    request.get_dest_id(),
-                                                    request.get_dest_port(),
-                                                    request.get_cmd(),
-                                                    is_reply,
-                                                    request.get_invoke_id(),
-                                                    b"\x00\x00\x00\x00");
-                    if self.summarize {
-                        reply_msg.summarize(InOutClientBH::OutToClnt, self.dump);
-                    }
-                    if let Err(err) = (&client.sock).write_all(&reply_msg.0) {
-                        warn!("error reply cmd=DELNOTIF to client: {err}");
-                    }
+                {
+                  // send a reply to the client with no error
+                  let is_reply = true;
+                  let reply_msg = AdsMessage::new(request.get_source_id(),
+                                                  client_source_port,
+                                                  request.get_dest_id(),
+                                                  request.get_dest_port(),
+                                                  request.get_cmd(),
+                                                  is_reply,
+                                                  request.get_invoke_id(),
+                                                  b"\x00\x00\x00\x00");
+                  if self.summarize {
+                      reply_msg.summarize(InOutClientBH::OutToClnt, self.dump);
+                  }
+                  if let Err(err) = (&client.sock).write_all(&reply_msg.0) {
+                      warn!("error reply cmd=DELNOTIF to client: {err}");
+                  }
+                }
+                if do_not_talk_to_beckhoff {
                     return;
                 }
                 // Continue: Remove the notification in Beckhoff
@@ -842,6 +881,7 @@ impl Distributor {
 
             let client_req_invoke_id = ClientRequest { index,
                                                        invoke_id: invoke_id_orig,
+                                                       client_source_port: client_source_port,
                                                        add_notif_req_data };
             self.invoke_id_to_client_map.insert(invoke_id, client_req_invoke_id);
         } else {

@@ -164,7 +164,7 @@ impl AdsMessage {
         let dport = self.get_dest_port();
         let stf = self.get_state_flags();
         let mut err = self.get_error_code();
-        let inv = self.get_invoke_id();
+        let invoke_id = self.get_invoke_id();
         let cmd = self.get_cmd();
         let cmdname = match cmd {
             DEVINFO => "DevInfo",
@@ -180,7 +180,7 @@ impl AdsMessage {
         };
         let reply = stf & 1 != 0;
 
-        let prefix = format!("{in_out_bh_clnt:?} {} {}:{}[{inv:#08x}]->{}:{}  {cmdname}",
+        let prefix = format!("{in_out_bh_clnt:?} {} {}:{}[{invoke_id:#08x}]->{}:{}  {cmdname}",
                              if reply { "Rep" } else { "Req" },
                              self.get_source_id(), self.get_source_port(),
                              self.get_dest_id(), self.get_dest_port());
@@ -192,7 +192,7 @@ impl AdsMessage {
             let num_stamps = LE::read_u32(&self.0[42..]);
             let timestamp = LE::read_u64(&self.0[46..]);
             let num_samples = LE::read_u32(&self.0[54..]);
-            debug!("{prefix}: pay_len={pay_len} error={error} invoke_id={invoke_id} \
+            debug!("{prefix}: pay_len={pay_len} error={error} invoke_id={invoke_id:#08x} \
                     nots_len={nots_len} num_stamps={num_stamps} timestamp={timestamp} \
                     num_samples={num_samples}");
             debug_printed = true;
@@ -216,7 +216,12 @@ impl AdsMessage {
                     let igrp = LE::read_u32(&self.0[38..]);
                     let ioff = LE::read_u32(&self.0[42..]);
                     let len  = LE::read_u32(&self.0[46..]);
-                    debug!("{prefix}: {igrp:#x}:{ioff:#x} {len} bytes");
+                    if cmd == WRITE && igrp == 0xF006 && len == 4 {
+                        let handle = LE::read_u32(&self.0[50..]);
+                        debug!("{prefix}: symbol release handle{handle:x}");
+                    } else {
+                        debug!("{prefix}: {igrp:#x}:{ioff:#x} {len} bytes");
+                    }
                     debug_printed = true;
                 }
                 ADDNOTIF => if self.0.len() >= 61 {
@@ -228,13 +233,13 @@ impl AdsMessage {
                     let maxdelay = LE::read_u32(&self.0[54..]);
                     let cycletime = LE::read_u32(&self.0[58..]);
                     debug!("{prefix}: {igrp:#x}:{ioff:#x} {len} bytes transmode={transmode} \
-                            maxdelay={maxdelay} cycletime={cycletime} invoke_id={invoke_id}");
+                            maxdelay={maxdelay} cycletime={cycletime} invoke_id={invoke_id:#08x}");
                     debug_printed = true;
                 }
                 DELNOTIF => if self.0.len() >= 42 {
                     let invoke_id = LE::read_u32(&self.0[34..]);
                     let handle = LE::read_u32(&self.0[38..]);
-                    debug!("{prefix}: dport={dport} handle={handle} invoke_id={invoke_id}");
+                    debug!("{prefix}: dport={dport} handle={handle} invoke_id={invoke_id:#08x}");
                     debug_printed = true;
                 }
                 READWRITE => if self.0.len() >= 54 {
@@ -253,7 +258,7 @@ impl AdsMessage {
                     let invoke_id = LE::read_u32(&self.0[34..]);
                     let result = LE::read_u32(&self.0[38..]);
                     let handle = LE::read_u32(&self.0[42..]);
-                    debug!("{prefix}: result={result} handle={handle} invoke_id={invoke_id}");
+                    debug!("{prefix}: result={result} handle={handle} invoke_id={invoke_id:#08x}");
                     debug_printed = true;
                 }
                 NOTIF => {}
@@ -264,16 +269,16 @@ impl AdsMessage {
                     }
                     if err != 0 {
                         let msg: ads::Result<()> = ads::errors::ads_error("ERROR", err);
-                        debug!("{prefix}: {} invoke_id={invoke_id}\n", msg.unwrap_err());
+                        debug!("{prefix}: {} invoke_id={invoke_id:#08x}\n", msg.unwrap_err());
                     } else {
-                        debug!("{prefix}: no error invoke_id={invoke_id}\n");
+                        debug!("{prefix}: no error invoke_id={invoke_id:#08x}\n");
                     }
                     debug_printed = true;
                 }
             }
         }
         if ! debug_printed {
-            debug!("{in_out_bh_clnt:?} {} {}:{}[{inv:#08x}]->{}:{}  {cmdname}",
+            debug!("{in_out_bh_clnt:?} {} {}:{}[{invoke_id:#08x}]->{}:{}  {cmdname}",
                    if reply { "Rep" } else { "Req" },
                    self.get_source_id(), self.get_source_port(),
                    self.get_dest_id(), self.get_dest_port());
